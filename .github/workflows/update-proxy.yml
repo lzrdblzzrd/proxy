@@ -1,0 +1,1028 @@
+name: сборка proxy.txt
+
+on:
+  schedule:
+    - cron: "0 21 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: proxy-publish
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: сборка и публикация
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: write
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: клонирование репозитория
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: true
+
+      - name: инициализация чистой ветки
+        run: |
+          set -u
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          current_commit=$(git rev-parse HEAD)
+          git checkout --orphan temp
+          git rm -rfq .
+          git checkout "$current_commit" -- .github/workflows
+
+      - name: клонирование источников
+        run: |
+          set -u
+
+          git clone --depth 1 -q https://github.com/igareck/vpn-configs-for-russia.git "$RUNNER_TEMP/source"
+          git -C "$RUNNER_TEMP/source" log -1 --format='источник: %h, %ad' --date=short
+
+      - name: отметка времени
+        run: echo "STAMP=$(TZ='Europe/Moscow' date +'%d.%m.%Y %H:%M')" >> "$GITHUB_ENV"
+
+      - name: установка sing-box
+        run: |
+          set -u
+
+          version="1.14.7"
+          archive="sing-box-${version}-linux-amd64.tar.gz"
+          curl --fail --silent --show-error --location --retry 4 \
+            --output "$RUNNER_TEMP/$archive" \
+            "https://github.com/SagerNet/sing-box/releases/download/v${version}/${archive}"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/sing-box-${version}-linux-amd64" >> "$GITHUB_PATH"
+
+      - name: установка babel
+        run: python3 -m pip install --quiet --break-system-packages babel
+
+      - name: кэш стран
+        uses: actions/cache@v4
+        with:
+          path: .geo-cache.json
+          key: geo-${{ github.run_id }}
+          restore-keys: |
+            geo-
+
+      - name: сборка proxy.txt
+        run: |
+          set -u
+
+          python3 <<'PY'
+          #!/usr/bin/env python3
+          """Build proxy.txt: aggregate lists, sanitize, detect exit countries, rename."""
+          import base64
+          import collections
+          import glob
+          import hashlib
+          import ipaddress
+          import json
+          import os
+          import re
+          import socket
+          import subprocess
+          import sys
+          import time
+          import urllib.parse
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+
+          SCHEMES = (
+              "vless", "vmess", "ss", "ssr", "trojan", "trojan-go", "hysteria",
+              "hysteria2", "hy2", "tuic", "wireguard", "wg", "socks", "socks5",
+              "socks4", "juicity", "anytls", "shadowtls", "mieru", "naive+https", "ssh",
+          )
+          URI_RE = re.compile(
+              r"(?i)\b(?:" + "|".join(re.escape(s) for s in SCHEMES) + r")://[^\s\"'<>`]+"
+          )
+          CJK_RE = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\u3000-\u303f]")
+          B64_RE = re.compile(r"[A-Za-z0-9+/=_-]+")
+          IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".bmp")
+          MIN_LINKS = 1000
+          VMESS_SECURITY = {"auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305", "aes-128-cfb"}
+
+          BATCH_SIZE = 300
+          PROBE_WORKERS = 50
+          PROBE_TIMEOUT = 5
+          PORT_BASE = 20000
+          CACHE_TTL_OK = 30 * 86400
+          CACHE_TTL_UNKNOWN = 3 * 86400
+
+          PROTO_NAMES = {
+              "vless": "VLESS", "vmess": "VMess", "ss": "Shadowsocks", "trojan": "Trojan",
+              "hysteria2": "Hysteria2", "hy2": "Hysteria2",
+          }
+          CAT_FLAGS = {"black": "\U0001F3F4", "white": "\U0001F3F3\uFE0F"}
+          UNKNOWN_FLAG = "\U0001F310"
+
+
+          # ---------- link extraction ----------
+
+          def b64decode_lenient(text):
+              value = text.strip().replace("-", "+").replace("_", "/")
+              value += "=" * (-len(value) % 4)
+              return base64.b64decode(value, validate=True)
+
+
+          def vmess_payload(link):
+              body = link.split("#", 1)[0]
+              payload = body[8:].split("?", 1)[0]
+              data = json.loads(b64decode_lenient(payload).decode("utf-8", "ignore"))
+              if not (data.get("add") and data.get("port") and data.get("id")):
+                  return None
+              return data
+
+
+          def is_valid(link):
+              scheme = link.split("://", 1)[0].lower()
+              body = link.split("#", 1)[0]
+              payload = body[len(scheme) + 3:]
+              if len(payload) < 8 or CJK_RE.search(payload):
+                  return False
+              if scheme == "vmess":
+                  try:
+                      return vmess_payload(link) is not None
+                  except Exception:
+                      return False
+              if scheme == "ss":
+                  if "@" in payload:
+                      try:
+                          parts = urllib.parse.urlsplit("ss://" + payload)
+                          return bool(parts.hostname and parts.port)
+                      except Exception:
+                          return False
+                  try:
+                      decoded = b64decode_lenient(payload).decode("utf-8", "ignore")
+                      return "@" in decoded and ":" in decoded.rsplit("@", 1)[1]
+                  except Exception:
+                      return False
+              try:
+                  parts = urllib.parse.urlsplit(body)
+                  return bool(parts.hostname and parts.port)
+              except Exception:
+                  return False
+
+
+          def clean_token(token):
+              token = token.rstrip(".,;")
+              for opening, closing in (("(", ")"), ("[", "]"), ("{", "}")):
+                  while token.endswith(closing) and token.count(closing) > token.count(opening):
+                      token = token[:-1]
+              return token
+
+
+          def extract_links(text):
+              found = []
+              for match in URI_RE.finditer(text):
+                  token = clean_token(match.group(0))
+                  if is_valid(token):
+                      found.append(token)
+              return found
+
+
+          def decode_whole_base64(text):
+              compact = re.sub(r"\s+", "", text)
+              if len(compact) < 80 or not B64_RE.fullmatch(compact):
+                  return []
+              for pad in ("", "=", "=="):
+                  try:
+                      raw = base64.urlsafe_b64decode(compact + pad) if ("-" in compact or "_" in compact) \
+                          else base64.b64decode(compact + pad)
+                      decoded = raw.decode("utf-8", "ignore")
+                      if "://" in decoded:
+                          return extract_links(decoded)
+                  except Exception:
+                      pass
+              return []
+
+
+          # ---------- sanitize ----------
+
+          def host_port_ok(text):
+              t = str(text).strip()
+              if not t:
+                  return True
+              if "://" in t or any(c.isspace() for c in t):
+                  return False
+              if any(c in "/?#@" for c in t):
+                  return False
+              if t.startswith("["):
+                  close = t.find("]")
+                  if close < 0:
+                      return False
+                  try:
+                      ipaddress.IPv6Address(t[1:close].split("%")[0])
+                  except ValueError:
+                      return False
+                  rest = t[close + 1:]
+                  if not rest:
+                      return True
+                  if not rest.startswith(":"):
+                      return False
+                  port = rest[1:]
+                  return port.isdigit() and 1 <= int(port) <= 65535
+              try:
+                  ipaddress.ip_address(t)
+                  return True
+              except ValueError:
+                  pass
+              host = t
+              port = None
+              if ":" in t:
+                  if t.count(":") > 1:
+                      return False
+                  host, port = t.rsplit(":", 1)
+              if not host:
+                  return False
+              if port is not None and (not port.isdigit() or not (1 <= int(port) <= 65535)):
+                  return False
+              if all(c.isdigit() or c == "." for c in host):
+                  try:
+                      ipaddress.IPv4Address(host)
+                      return True
+                  except ValueError:
+                      return False
+              try:
+                  ace = host.encode("idna").decode("ascii")
+              except Exception:
+                  return False
+              if ace.endswith("."):
+                  ace = ace[:-1]
+              if not ace or len(ace) > 253:
+                  return False
+              for label in ace.split("."):
+                  if not label or len(label) > 63 or label.startswith("-") or label.endswith("-"):
+                      return False
+                  if not re.fullmatch(r"[A-Za-z0-9_-]+", label):
+                      return False
+              return True
+
+
+          def host_name_ok(text):
+              t = str(text).strip()
+              if not t:
+                  return True
+              if "://" in t or any(c.isspace() for c in t):
+                  return False
+              if any(c in "/?#@" for c in t):
+                  return False
+              if t.startswith("["):
+                  close = t.find("]")
+                  if close < 0:
+                      return False
+                  try:
+                      ipaddress.IPv6Address(t[1:close].split("%")[0])
+                  except ValueError:
+                      return False
+                  return close == len(t) - 1
+              if ":" in t:
+                  return False
+              try:
+                  ipaddress.ip_address(t)
+                  return True
+              except ValueError:
+                  pass
+              if all(c.isdigit() or c == "." for c in t):
+                  return False
+              try:
+                  ace = t.encode("idna").decode("ascii")
+              except Exception:
+                  return False
+              if ace.endswith("."):
+                  ace = ace[:-1]
+              if not ace or len(ace) > 253:
+                  return False
+              for label in ace.split("."):
+                  if not label or len(label) > 63 or label.startswith("-") or label.endswith("-"):
+                      return False
+                  if not re.fullmatch(r"[A-Za-z0-9_-]+", label):
+                      return False
+              return True
+
+
+          def reality_key_ok(text):
+              t = str(text).strip()
+              if t.endswith("="):
+                  t = t.rstrip("=")
+              if not re.fullmatch(r"[A-Za-z0-9_-]{43}", t):
+                  return False
+              try:
+                  return len(base64.urlsafe_b64decode(t + "=" * (-len(t) % 4))) == 32
+              except Exception:
+                  return False
+
+
+          def json_object_ok(text):
+              try:
+                  return isinstance(json.loads(text), dict)
+              except Exception:
+                  return False
+
+
+          def strip_params(link, names):
+              base, hash_sep, fragment = link.partition("#")
+              head, query_sep, query = base.partition("?")
+              if not query_sep:
+                  return link
+              kept = [seg for seg in query.split("&") if urllib.parse.unquote(seg.split("=", 1)[0]).lower() not in names]
+              result = head + ("?" + "&".join(kept) if kept else "")
+              return result + (("#" + fragment) if hash_sep else "")
+
+
+          def vmess_transport_type(data):
+              net = str(data.get("net", "")).strip().lower()
+              if net in ("", "raw", "tcp"):
+                  return "http" if str(data.get("type", "")).strip().lower() == "http" else "tcp"
+              if net in ("h2", "http"):
+                  return "http"
+              return net
+
+
+          def cs_insecure(value):
+              for part in re.split(r"[:\s,]+", str(value)):
+                  upper = part.upper()
+                  if "CBC" in upper or "RC4" in upper or "3DES" in upper or upper.startswith("TLS_RSA_"):
+                      return True
+              return False
+
+
+          def transport_host_ok(host, transport):
+              items = str(host).split(",") if transport == "http" else [str(host)]
+              return all(host_port_ok(item) for item in items)
+
+
+          def sanitize_link(link):
+              scheme = link.split("://", 1)[0].lower()
+              body = link.split("#", 1)[0]
+              if scheme == "vmess":
+                  data = vmess_payload(link)
+                  if data is None:
+                      return None, "error"
+                  tls = str(data.get("tls", "")).strip()
+                  if tls and tls.lower() not in ("tls", "none"):
+                      return None, "error"
+                  transport = vmess_transport_type(data)
+                  if transport in ("http", "ws", "httpupgrade") and not transport_host_ok(data.get("host", ""), transport):
+                      return None, "error"
+                  scy = str(data.get("scy", "")).strip().lower()
+                  if scy and scy not in VMESS_SECURITY:
+                      data.pop("scy", None)
+                      payload = base64.b64encode(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).decode("ascii")
+                      return "vmess://" + payload, "fixed"
+                  return link, "ok"
+              if scheme == "vless":
+                  try:
+                      query = urllib.parse.parse_qs(urllib.parse.urlsplit(body).query, keep_blank_values=True)
+                  except Exception:
+                      return link, "ok"
+                  security = (query.get("security") or [""])[0].strip().lower()
+                  pbk = (query.get("pbk") or [""])[0]
+                  sid = (query.get("sid") or [""])[0].strip()
+                  if security == "reality" or pbk:
+                      if not pbk or not reality_key_ok(pbk):
+                          return None, "error"
+                      if sid and (len(sid) > 16 or not re.fullmatch(r"[0-9a-fA-F]*", sid)):
+                          return None, "error"
+                  transport = (query.get("type") or query.get("net") or [""])[0].strip().lower()
+                  if transport in ("http", "ws", "httpupgrade") and not transport_host_ok((query.get("host") or [""])[0], transport):
+                      return None, "error"
+                  drop = set()
+                  headers = (query.get("headers") or [""])[0]
+                  if headers and len(headers.split("|")) % 2 != 0:
+                      drop.add("headers")
+                  extra = (query.get("extra") or [""])[0]
+                  if extra.strip() and not json_object_ok(extra):
+                      drop.add("extra")
+                  finalmask = (query.get("fm") or [""])[0]
+                  if finalmask.strip() and not json_object_ok(finalmask):
+                      drop.add("fm")
+                  if drop:
+                      return strip_params(link, drop), "fixed"
+                  return link, "ok"
+              if scheme in ("trojan", "hysteria2", "hy2"):
+                  try:
+                      query = urllib.parse.parse_qs(urllib.parse.urlsplit(body).query, keep_blank_values=True)
+                  except Exception:
+                      return link, "ok"
+                  sni = (query.get("sni") or query.get("peer") or [""])[0]
+                  if sni and not host_name_ok(sni):
+                      return None, "error"
+                  drop = set()
+                  if scheme == "trojan" and cs_insecure((query.get("cs") or [""])[0]):
+                      drop.add("cs")
+                  if drop:
+                      return strip_params(link, drop), "fixed"
+                  return link, "ok"
+              return link, "ok"
+
+
+          # ---------- collect / dedupe ----------
+
+          def collect(root):
+              files = []
+              for dirpath, dirnames, filenames in os.walk(root):
+                  dirnames[:] = [d for d in dirnames if d != ".git"]
+                  files += [os.path.join(dirpath, f) for f in filenames]
+
+              def rank(path):
+                  rel = os.path.relpath(path, root).replace("\\", "/")
+                  if "/Export/" in rel:
+                      return 2
+                  return 0 if "/" not in rel else 1
+
+              files.sort(key=lambda p: (rank(p), os.path.relpath(p, root).lower()))
+
+              links = []
+              for path in files:
+                  if path.lower().endswith(IMAGE_EXT):
+                      continue
+                  try:
+                      raw = open(path, "rb").read()
+                  except OSError:
+                      continue
+                  if b"\x00" in raw[:4096]:
+                      continue
+                  text = raw.decode("utf-8", "ignore")
+                  found = extract_links(text)
+                  if not found:
+                      found = decode_whole_base64(text)
+                  name = os.path.basename(path)
+                  if name.startswith("BLACK"):
+                      category = "black"
+                  elif name.startswith("WHITE") or "White-Lists" in name:
+                      category = "white"
+                  else:
+                      category = None
+                  links.extend((link, category) for link in found)
+              return links
+
+
+          def identity(link):
+              if link.lower().startswith("vmess://"):
+                  data = vmess_payload(link)
+                  return ("vmess", str(data.get("add", "")).lower(), str(data.get("port", "")),
+                          str(data.get("id", "")).lower(), data.get("net"), data.get("path"),
+                          data.get("host"), data.get("tls"), data.get("sni"), data.get("scy"))
+              return link.split("#", 1)[0]
+
+
+          def dedupe(links):
+              seen, unique, removed = set(), [], 0
+              for link, category in links:
+                  if link.lower().startswith("vmess://"):
+                      data = vmess_payload(link)
+                      key = identity(link)
+                      link = "vmess://" + link.split("://", 1)[1].split("#", 1)[0].split("?", 1)[0]
+                  else:
+                      key = identity(link)
+                  if key in seen:
+                      removed += 1
+                      continue
+                  seen.add(key)
+                  unique.append((link, category))
+              return unique, removed
+
+
+          # ---------- sing-box outbounds ----------
+
+          def q1(query, key, default=""):
+              values = query.get(key)
+              return values[0] if values else default
+
+
+          def tls_from_query(query, host_default):
+              tls = {"enabled": True, "server_name": q1(query, "sni") or q1(query, "peer") or host_default}
+              if q1(query, "allowInsecure") in ("1", "true") or q1(query, "insecure") in ("1", "true"):
+                  tls["insecure"] = True
+              alpn = q1(query, "alpn")
+              if alpn:
+                  tls["alpn"] = [a for a in alpn.split(",") if a]
+              fp = q1(query, "fp")
+              if fp and fp != "none":
+                  tls["utls"] = {"enabled": True, "fingerprint": fp}
+              return tls
+
+
+          def transport_from(kind, query):
+              if kind in ("", "tcp", "raw"):
+                  return None
+              if kind == "ws":
+                  transport = {"type": "ws", "path": q1(query, "path") or "/"}
+                  host = q1(query, "host")
+                  if host:
+                      transport["headers"] = {"Host": host}
+                  return transport
+              if kind in ("http", "h2"):
+                  transport = {"type": "http"}
+                  host = q1(query, "host")
+                  if host:
+                      transport["host"] = [h for h in host.split(",") if h]
+                  path = q1(query, "path")
+                  if path:
+                      transport["path"] = path
+                  return transport
+              if kind == "grpc":
+                  transport = {"type": "grpc"}
+                  service = q1(query, "serviceName")
+                  if service:
+                      transport["service_name"] = service
+                  return transport
+              if kind == "httpupgrade":
+                  transport = {"type": "httpupgrade", "path": q1(query, "path") or "/"}
+                  host = q1(query, "host")
+                  if host:
+                      transport["host"] = host
+                  return transport
+              if kind == "quic":
+                  return {"type": "quic"}
+              return None
+
+
+          def outbound_for(link, tag):
+              scheme = link.split("://", 1)[0].lower()
+              body = link.split("#", 1)[0]
+              if scheme == "vless":
+                  parts = urllib.parse.urlsplit(body)
+                  query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
+                  out = {"type": "vless", "tag": tag, "server": parts.hostname, "server_port": parts.port or 443,
+                         "uuid": urllib.parse.unquote(parts.username or "")}
+                  flow = q1(query, "flow")
+                  if flow:
+                      out["flow"] = flow
+                  security = q1(query, "security").lower()
+                  if security in ("tls", "reality"):
+                      tls = tls_from_query(query, parts.hostname)
+                      if security == "reality":
+                          tls["reality"] = {"enabled": True, "public_key": q1(query, "pbk"), "short_id": q1(query, "sid")}
+                      out["tls"] = tls
+                  transport = transport_from(q1(query, "type") or "tcp", query)
+                  if transport:
+                      out["transport"] = transport
+                  return out
+              if scheme == "vmess":
+                  data = vmess_payload(link)
+                  out = {"type": "vmess", "tag": tag, "server": str(data.get("add")),
+                         "server_port": int(data.get("port")), "uuid": str(data.get("id"))}
+                  aid = int(data.get("aid") or 0)
+                  if aid:
+                      out["alter_id"] = aid
+                  out["security"] = str(data.get("scy") or "auto")
+                  if str(data.get("tls", "")).lower() == "tls":
+                      tls = {"enabled": True, "server_name": str(data.get("sni") or data.get("add"))}
+                      alpn = str(data.get("alpn") or "")
+                      if alpn:
+                          tls["alpn"] = [a for a in alpn.split(",") if a]
+                      fp = str(data.get("fp") or "")
+                      if fp and fp != "none":
+                          tls["utls"] = {"enabled": True, "fingerprint": fp}
+                      out["tls"] = tls
+                  net = str(data.get("net") or "tcp").lower()
+                  host = str(data.get("host") or "")
+                  path = str(data.get("path") or "")
+                  if net == "ws":
+                      transport = {"type": "ws", "path": path or "/"}
+                      if host:
+                          transport["headers"] = {"Host": host}
+                      out["transport"] = transport
+                  elif net in ("h2", "http") or (net in ("", "tcp") and str(data.get("type", "")).lower() == "http"):
+                      transport = {"type": "http"}
+                      if host:
+                          transport["host"] = [x for x in host.split(",") if x]
+                      if path:
+                          transport["path"] = path
+                      out["transport"] = transport
+                  elif net == "grpc":
+                      transport = {"type": "grpc"}
+                      if path:
+                          transport["service_name"] = path
+                      out["transport"] = transport
+                  elif net == "httpupgrade":
+                      transport = {"type": "httpupgrade", "path": path or "/"}
+                      if host:
+                          transport["host"] = host
+                      out["transport"] = transport
+                  elif net in ("", "tcp", "raw"):
+                      pass
+                  else:
+                      return None
+                  return out
+              if scheme == "trojan":
+                  parts = urllib.parse.urlsplit(body)
+                  query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
+                  out = {"type": "trojan", "tag": tag, "server": parts.hostname, "server_port": parts.port or 443,
+                         "password": urllib.parse.unquote(parts.username or ""), "tls": tls_from_query(query, parts.hostname)}
+                  transport = transport_from(q1(query, "type") or "tcp", query)
+                  if transport:
+                      out["transport"] = transport
+                  return out
+              if scheme in ("hysteria2", "hy2"):
+                  parts = urllib.parse.urlsplit(body)
+                  query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
+                  out = {"type": "hysteria2", "tag": tag, "server": parts.hostname, "server_port": parts.port or 443,
+                         "password": urllib.parse.unquote(parts.username or ""), "tls": tls_from_query(query, parts.hostname)}
+                  obfs = q1(query, "obfs")
+                  if obfs == "salamander":
+                      out["obfs"] = {"type": "salamander", "password": q1(query, "obfs-password")}
+                  return out
+              if scheme == "ss":
+                  payload = body[5:]
+                  if "@" in payload:
+                      userinfo, hostpart = payload.rsplit("@", 1)
+                      hostpart = hostpart.split("?", 1)[0]
+                      if ":" not in userinfo:
+                          try:
+                              userinfo = b64decode_lenient(userinfo).decode()
+                          except Exception:
+                              return None
+                      method, _, password = userinfo.partition(":")
+                      host, _, port = hostpart.rpartition(":")
+                      query = urllib.parse.parse_qs(urllib.parse.urlsplit(body).query, keep_blank_values=True)
+                  else:
+                      try:
+                          decoded = b64decode_lenient(payload).decode()
+                      except Exception:
+                          return None
+                      creds, _, hostport = decoded.rpartition("@")
+                      method, _, password = creds.partition(":")
+                      host, _, port = hostport.rpartition(":")
+                      query = {}
+                  out = {"type": "shadowsocks", "tag": tag, "server": host, "server_port": int(port),
+                         "method": method, "password": password}
+                  plugin = q1(query, "plugin")
+                  if plugin:
+                      pieces = plugin.split(";")
+                      out["plugin"] = pieces[0]
+                      if len(pieces) > 1:
+                          out["plugin_opts"] = ";".join(pieces[1:])
+                  return out
+              return None
+
+
+          def build_config(items):
+              inbounds, outbounds, rules, used = [], [], [], []
+              for index, (key, link) in enumerate(items):
+                  out = outbound_for(link, f"p{index}")
+                  if out is None:
+                      continue
+                  port = PORT_BASE + len(outbounds)
+                  inbounds.append({"type": "mixed", "tag": f"in{index}", "listen": "127.0.0.1", "listen_port": port})
+                  outbounds.append(out)
+                  rules.append({"inbound": [f"in{index}"], "outbound": f"p{index}"})
+                  used.append((key, port))
+              config = {"log": {"level": "error"}, "inbounds": inbounds, "outbounds": outbounds,
+                        "route": {"rules": rules}}
+              return config, used
+
+
+          def sb_check(sing_box, config_path):
+              try:
+                  return subprocess.run([sing_box, "check", "-c", config_path],
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+              except Exception:
+                  return False
+
+
+          def split_valid(sing_box, items, tmpdir, depth=0):
+              """Return (valid_items, invalid_keys) by checking configs, bisecting on failure."""
+              if not items:
+                  return [], []
+              config, used = build_config(items)
+              if not used:
+                  return [], [key for key, _ in items]
+              path = os.path.join(tmpdir, f"check-{depth}.json")
+              with open(path, "w", encoding="utf-8") as handle:
+                  json.dump(config, handle)
+              if sb_check(sing_box, path):
+                  # Items whose outbound could not be built are the difference.
+                  used_keys = {key for key, _ in used}
+                  return [item for item in items if item[0] in used_keys], [key for key, _ in items if key not in used_keys]
+              if len(items) == 1:
+                  return [], [items[0][0]]
+              middle = len(items) // 2
+              good1, bad1 = split_valid(sing_box, items[:middle], tmpdir, depth + 1)
+              good2, bad2 = split_valid(sing_box, items[middle:], tmpdir, depth + 1)
+              return good1 + good2, bad1 + bad2
+
+
+          def wait_ports(ports, deadline=20):
+              start = time.time()
+              pending = set(ports)
+              while pending and time.time() - start < deadline:
+                  for port in list(pending):
+                      try:
+                          with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                              pending.discard(port)
+                      except OSError:
+                          pass
+                  if pending:
+                      time.sleep(0.2)
+              return not pending
+
+
+          def probe_port(port):
+              try:
+                  result = subprocess.run(
+                      ["curl", "-sS", "--max-time", str(PROBE_TIMEOUT), "-x", f"http://127.0.0.1:{port}",
+                       "https://www.cloudflare.com/cdn-cgi/trace"],
+                      capture_output=True, timeout=PROBE_TIMEOUT + 3)
+                  text = result.stdout.decode("utf-8", "ignore")
+                  for line in text.splitlines():
+                      if line.startswith("loc="):
+                          code = line[4:].strip().upper()
+                          if re.fullmatch(r"[A-Z]{2}", code):
+                              return code
+              except Exception:
+                  pass
+              return None
+
+
+          def probe_batch(sing_box, items, tmpdir):
+              config, used = build_config(items)
+              if not used:
+                  return {}
+              path = os.path.join(tmpdir, "run.json")
+              with open(path, "w", encoding="utf-8") as handle:
+                  json.dump(config, handle)
+              log_path = os.path.join(tmpdir, "sing-box.log")
+              with open(log_path, "w", encoding="utf-8") as log:
+                  process = subprocess.Popen([sing_box, "run", "-c", path],
+                                             stdout=subprocess.DEVNULL, stderr=log)
+              try:
+                  ports = [port for _, port in used]
+                  if not wait_ports(ports):
+                      return {}
+                  with ThreadPoolExecutor(max_workers=PROBE_WORKERS) as pool:
+                      results = list(pool.map(lambda pair: (pair[0], probe_port(pair[1])), used))
+                  return {key: code for key, code in results if code}
+              finally:
+                  process.terminate()
+                  try:
+                      process.wait(timeout=10)
+                  except subprocess.TimeoutExpired:
+                      process.kill()
+
+
+          # ---------- country names ----------
+
+          try:
+              from babel import Locale
+              TERRITORIES = Locale("ru").territories
+          except Exception:
+              TERRITORIES = {}
+
+
+          def flag_of(code):
+              if not re.fullmatch(r"[A-Z]{2}", code or ""):
+                  return ""
+              return "".join(chr(0x1F1E6 + ord(c) - ord("A")) for c in code)
+
+
+          def country_name(code):
+              if not code or code == "??":
+                  return None
+              name = TERRITORIES.get(code)
+              return str(name) if name else code
+
+
+          def alpha_key(text):
+              value = re.sub(r"^[^\w]+", "", str(text).strip(), flags=re.UNICODE)
+              if not value:
+                  value = str(text)
+              return value.casefold()
+
+
+          # ---------- cache ----------
+
+          def load_cache(path):
+              try:
+                  with open(path, encoding="utf-8") as handle:
+                      data = json.load(handle)
+                  return data if isinstance(data, dict) else {}
+              except Exception:
+                  return {}
+
+
+          def key_for(link):
+              return hashlib.sha256(str(identity(link)).encode("utf-8")).hexdigest()[:16]
+
+
+          def cache_fresh(entry, now):
+              if not entry:
+                  return False
+              code = entry.get("c")
+              age = now - int(entry.get("t", 0))
+              if code in (None, "", "??"):
+                  return age < CACHE_TTL_UNKNOWN
+              return age < CACHE_TTL_OK
+
+
+          # ---------- rename ----------
+
+          def rename_link(link, name):
+              scheme = link.split("://", 1)[0].lower()
+              if scheme == "vmess":
+                  data = vmess_payload(link)
+                  data["ps"] = name
+                  payload = base64.b64encode(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).decode("ascii")
+                  return "vmess://" + payload
+              body = link.split("#", 1)[0]
+              return body + "#" + urllib.parse.quote(name, safe="")
+
+
+          def original_name(link):
+              if link.lower().startswith("vmess://"):
+                  try:
+                      data = vmess_payload(link)
+                      return str(data.get("ps") or "").strip()
+                  except Exception:
+                      return ""
+              if "#" in link:
+                  return urllib.parse.unquote(link.split("#", 1)[1]).strip()
+              return ""
+
+
+          def main():
+              root = Path(os.environ.get("RUNNER_TEMP", ".")) / "source"
+              out_path = Path("proxy.txt")
+              cache_path = os.environ.get("GEO_CACHE", ".geo-cache.json")
+              sing_box = os.environ.get("SING_BOX", "sing-box")
+              stamp = os.environ.get("STAMP", "")
+
+              links = collect(str(root))
+              unique, removed = dedupe(links)
+
+              cleaned, dropped, fixed = [], 0, 0
+              for link, category in unique:
+                  new_link, action = sanitize_link(link)
+                  if new_link is None:
+                      dropped += 1
+                      continue
+                  if action == "fixed":
+                      fixed += 1
+                  cleaned.append((new_link, category))
+              unique, merged_after_fix = dedupe(cleaned)
+              removed += merged_after_fix
+
+              if len(unique) < MIN_LINKS:
+                  print(f"ошибка: найдено {len(unique)} ссылок, это меньше порога {MIN_LINKS}", file=sys.stderr)
+                  return 1
+
+              now = int(time.time())
+              cache = load_cache(cache_path)
+              todo = []
+              for link, _ in unique:
+                  key = key_for(link)
+                  entry = cache.get(key)
+                  if not cache_fresh(entry, now):
+                      todo.append((key, link))
+
+              limit = int(os.environ.get("GEO_LIMIT", "0") or 0)
+              if limit:
+                  todo = todo[:limit]
+
+              checked = 0
+              found = 0
+              sing_box_ok = os.path.exists(sing_box) or shutil_which(sing_box)
+              if todo and sing_box_ok:
+                  tmpdir = os.path.join(os.environ.get("RUNNER_TEMP", "."), "geo")
+                  os.makedirs(tmpdir, exist_ok=True)
+                  started = time.time()
+                  for start in range(0, len(todo), BATCH_SIZE):
+                      batch = todo[start:start + BATCH_SIZE]
+                      valid, invalid = split_valid(sing_box, batch, tmpdir, start)
+                      for key in invalid:
+                          cache[key] = {"c": "??", "t": now}
+                      result = probe_batch(sing_box, valid, tmpdir)
+                      for key, _ in valid:
+                          cache[key] = {"c": result.get(key, "??"), "t": now}
+                      checked += len(batch)
+                      found += len(result)
+                      print(f"проверено {min(start + BATCH_SIZE, len(todo))}/{len(todo)}, "
+                            f"стран найдено {found}, прошло {int(time.time() - started)} с", flush=True)
+              elif todo:
+                  print("предупреждение: sing-box не найден, страны не проверялись", file=sys.stderr)
+
+              with open(cache_path, "w", encoding="utf-8") as handle:
+                  json.dump(cache, handle, ensure_ascii=False, separators=(",", ":"))
+
+              records = []
+              for index, (link, category) in enumerate(unique):
+                  key = key_for(link)
+                  code = (cache.get(key) or {}).get("c") or "??"
+                  proto = link.split("://", 1)[0].lower()
+                  proto_name = PROTO_NAMES.get(proto, proto.upper())
+                  cat_flag = CAT_FLAGS.get(category, UNKNOWN_FLAG)
+                  name_ru = country_name(code)
+                  if name_ru:
+                      name = f"{cat_flag} {flag_of(code)} {name_ru} | {proto_name}"
+                      sort_key = (0, name_ru.casefold(), proto_name, index)
+                  else:
+                      original = original_name(link)
+                      label = f"{original}*" if original else "Страна не определена*"
+                      name = f"{cat_flag} {label} | {proto_name}"
+                      sort_key = (1, alpha_key(original or "Страна не определена"), proto_name, index)
+                  records.append((sort_key, link, category, name))
+              records.sort(key=lambda item: item[0])
+
+              final = [(rename_link(link, name), category) for _, link, category, name in records]
+
+              black = sum(1 for _, category in final if category == "black")
+              white = sum(1 for _, category in final if category == "white")
+
+              stamp_date, _, stamp_time = stamp.partition(" ")
+              announce = (
+                  f"Стандартные серверы: {black}\n"
+                  f"Серверы для белых списков: {white}\n"
+                  f"\n"
+                  f"Звёздочкой помечены не проверенные серверы\n"
+                  f"\n"
+                  f"Последнее обновление файла на GitHub - {stamp_date} в {stamp_time}"
+              )
+              header = [
+                  "#profile-update-interval: 24",
+                  "#profile-web-page-url: https://github.com/lzrdblzzrd/proxy",
+                  "#support-url: https://t.me/lzrdblzzrd",
+                  "#announce: base64:" + base64.b64encode(announce.encode("utf-8")).decode("ascii"),
+              ]
+
+              payload = "\n".join(header + [link for link, _ in final]) + "\n"
+              encoded = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+              tmp_path = out_path.with_suffix(".tmp")
+              with tmp_path.open("w", encoding="utf-8", newline="\n") as handle:
+                  handle.write(encoded + "\n")
+              tmp_path.replace(out_path)
+
+              counts = collections.Counter(link.split("://", 1)[0].lower() for link, _ in final)
+              print(f"найдено: {len(links)}, дубликатов: {removed}, записано: {len(final)}")
+              print(f"удалено битых: {dropped}, исправлено: {fixed}")
+              print(f"чёрные/белые: {black}/{white}")
+              print(f"проверено сейчас: {checked}, проверено всего в кэше: {len(cache)}")
+              print("протоколы:", dict(sorted(counts.items(), key=lambda item: -item[1])))
+              print("размер:", out_path.stat().st_size, "байт")
+              return 0
+
+
+          def shutil_which(name):
+              from shutil import which
+              return which(name)
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
+
+      - name: публикация proxy.txt
+        run: |
+          set -u
+
+          git add proxy.txt .github/workflows
+          git commit -m "$STAMP"
+          git push --force origin temp:main
+
+  cleanup:
+    name: удаление старых запусков workflow
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: none
+      actions: write
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: удаление старых запусков workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -u
+
+          runs_file=$(mktemp)
+          trap 'rm -f "$runs_file"' EXIT
+
+          gh api \
+            --paginate \
+            "repos/$GH_REPO/actions/runs?per_page=100" \
+            --jq '.workflow_runs[].id' \
+            > "$runs_file"
+
+          while IFS= read -r run_id; do
+            [[ -n "$run_id" ]] || continue
+            [[ "$run_id" != "$CURRENT_RUN_ID" ]] || continue
+
+            gh api \
+              --method DELETE \
+              "repos/$GH_REPO/actions/runs/$run_id"
+          done < "$runs_file"
